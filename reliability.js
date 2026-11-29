@@ -1,0 +1,8 @@
+/* RC8 local-only measurement and conservative clock preview. */
+(function(root){'use strict';
+function summarize(rows){const n=rows.length,accepted=rows.filter(r=>r.actual!==null),correct=accepted.filter(r=>r.actual===r.expected).length;return {samples:n,correct,incorrect:accepted.length-correct,rejected:n-accepted.length,accuracy:n?correct/n:null,acceptedAccuracy:accepted.length?correct/accepted.length:null};}
+function sample(expected,actual,confidence,meta={}){if(!Number.isInteger(expected)||expected<0)throw Error('Enter the physical value first');return {expected,actual:Number.isInteger(actual)&&actual>=0?actual:null,confidence:Number.isFinite(confidence)?confidence:null,...meta};}
+// Only infer motion from a pair of time-stamped verified observations; never issue commands.
+function clockEstimate(prev,last,at,maxAge=1500){if(!last||!Number.isFinite(at)||!Number.isFinite(last.at)||!Number.isInteger(last.value)||last.value<0||at<last.at)return {state:'unknown',value:null};const age=at-last.at;if(age>Math.min(maxAge,1500))return {state:'stale',value:last.value};if(last.value===0)return {state:'zero',value:0};if(!prev||!Number.isFinite(prev.at)||!Number.isInteger(prev.value)||prev.at>=last.at)return {state:'verified',value:last.value};const dt=last.at-prev.at,delta=prev.value-last.value;if(dt>=1000&&delta===0)return {state:'stopped-or-unchanged',value:last.value};if(delta>0&&dt>=500&&dt<=3500&&Math.abs(delta-dt/1000)<=.65)return {state:'predicted',value:Math.max(0,last.value-Math.floor(age/1000))};return {state:'uncertain',value:last.value};}
+const api={summarize,sample,clockEstimate};if(typeof module!=='undefined'&&module.exports)module.exports=api;else root.JesuitReliability=api;
+})(typeof globalThis!=='undefined'?globalThis:this);
