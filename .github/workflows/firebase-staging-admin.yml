@@ -6,8 +6,8 @@ concurrency:
   group: firebase-staging-admin-auth
   cancel-in-progress: false
 jobs:
-  verify:
-    if: github.repository_id == '1463355493' && github.ref == 'refs/heads/firebase-staging-admin' && github.event_name == 'workflow_dispatch' && github.actor == 'jaxstudyaidsJHS' && github.triggering_actor == 'jaxstudyaidsJHS'
+  assign-and-verify:
+    if: github.repository_id == '1463355493' && github.ref == 'refs/heads/firebase-staging-claims' && github.event_name == 'workflow_dispatch' && github.actor_id == '358473324' && github.triggering_actor == 'jaxstudyaidsJHS'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -25,38 +25,77 @@ jobs:
           access_token_lifetime: 300s
           create_credentials_file: false
           export_environment_variables: false
-      - name: Read-only Firebase test-account verification
+      - name: Assign and verify only the two approved staging accounts
         shell: bash
         env:
           STAGING_ACCESS_TOKEN: ${{ steps.auth.outputs.access_token }}
           STAGING_TEST_UIDS: ${{ secrets.JESUIT_STAGING_TEST_UIDS }}
         run: |
           python3 - <<'PY'
-          import json, os, re, sys, urllib.request, urllib.error
+          import hashlib, json, os, sys, urllib.request, urllib.error
+          expected = ["68af979e1ca1863d03a418a0dbcd7752adb696261bdb68a6359435dec2beb6c1", "7a9b2035fe726bd237df27fbd08aad6a5c2c115698cf714bf3fb17bbb2d317b0"]
           try:
               uids = json.loads(os.environ.get("STAGING_TEST_UIDS", ""))
-              if not isinstance(uids, list) or len(uids) != 2 or not all(isinstance(u, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,128}", u) for u in uids) or len(set(uids)) != 2:
+              if not isinstance(uids, list) or len(uids) != 2 or not all(isinstance(u, str) for u in uids):
+                  raise ValueError()
+              if [hashlib.sha256(u.encode()).hexdigest() for u in uids] != expected:
                   raise ValueError()
           except (ValueError, TypeError):
-              sys.exit("Configure the JESUIT_STAGING_TEST_UIDS secret as a JSON array of exactly two distinct test account UIDs.")
+              sys.exit("Secret does not match the two approved test accounts in operator-camera order. No writes attempted.")
           token = os.environ.get("STAGING_ACCESS_TOKEN", "")
           if not token:
-              sys.exit("Access token was not returned.")
-          url = "https://identitytoolkit.googleapis.com/v1/projects/jesuit-scoreboards-2-0-staging/accounts:lookup"
-          req = urllib.request.Request(url, data=json.dumps({"localId": uids}).encode(), headers={"Authorization": "Bearer " + token, "Content-Type": "application/json"}, method="POST")
+              sys.exit("Missing access token. No writes attempted.")
+          base = "https://identitytoolkit.googleapis.com/v1/projects/jesuit-scoreboards-2-0-staging/accounts:"
+          def call(method, body):
+              req = urllib.request.Request(base + method, data=json.dumps(body).encode(), headers={"Authorization": "Bearer " + token, "Content-Type": "application/json"}, method="POST")
+              try:
+                  with urllib.request.urlopen(req, timeout=30) as response:
+                      return json.load(response)
+              except urllib.error.HTTPError as err:
+                  raise RuntimeError(f"{method} failed (HTTP {err.code}); response suppressed") from None
+              except (OSError, ValueError):
+                  raise RuntimeError(f"{method} failed; response suppressed") from None
+          def lookup():
+              users = call("lookup", {"localId": uids}).get("users", [])
+              by_id = {u.get("localId"): u for u in users}
+              if set(by_id) != set(uids) or any(u.get("disabled", False) for u in users):
+                  raise RuntimeError("Both enabled accounts were not found")
+              result = {}
+              for uid in uids:
+                  claims = json.loads(by_id[uid].get("customAttributes") or "{}")
+                  if not isinstance(claims, dict):
+                      raise RuntimeError("Unexpected custom claim format")
+                  result[uid] = claims
+              return result
+          attempted = False
           try:
-              with urllib.request.urlopen(req, timeout=30) as response:
-                  result = json.load(response)
-          except urllib.error.HTTPError as err:
-              sys.exit(f"Staging read-only account lookup failed (HTTP {err.code}). Response suppressed.")
-          except (OSError, ValueError):
-              sys.exit("Staging read-only lookup failed. Response suppressed.")
-          accounts = result.get("users", [])
-          found = {user.get("localId") for user in accounts}
-          if found != set(uids):
-              sys.exit("Both configured test accounts could not be verified.")
-          if any(user.get("disabled", False) for user in accounts):
-              sys.exit("At least one test account is disabled.")
-          print("PASS: short-lived staging authentication and read-only lookup of two enabled test accounts.")
-          print("No accounts, claims, or database rules changed.")
+              original = lookup()
+              planned = {}
+              for uid, role in zip(uids, ["operator", "camera"]):
+                  desired = {"jesuitEnv": "staging", "jesuitGame": "unified-rehearsal", "jesuitRole": role}
+                  existing = original[uid]
+                  if any(k in existing and existing[k] != v for k, v in desired.items()):
+                      raise RuntimeError("Conflicting existing Jesuit claims; manual review required")
+                  planned[uid] = {**existing, **desired}
+                  if len(json.dumps(planned[uid], separators=(",", ":")).encode()) > 1000:
+                      raise RuntimeError("Merged claims exceed Firebase size limit")
+              print("PASS: preflight confirmed both exact approved accounts and compatible claims.")
+              for uid, role in zip(uids, ["operator", "camera"]):
+                  if lookup()[uid] != original[uid]:
+                      raise RuntimeError("Claims changed since preflight; stop for review")
+                  if planned[uid] != original[uid]:
+                      attempted = True
+                      call("update", {"localId": uid, "customAttributes": json.dumps(planned[uid], separators=(",", ":"))})
+                  if lookup()[uid] != planned[uid]:
+                      raise RuntimeError("Account verification failed")
+                  print(f"PASS: {role} staging claims verified; unrelated claims preserved.")
+              if lookup() != planned:
+                  raise RuntimeError("Final two-account verification failed")
+              print("PASS: both staging roles verified in unified-rehearsal.")
+              print("No database rules, passwords, billing settings or production resources changed.")
+          except (RuntimeError, ValueError, TypeError) as err:
+              if isinstance(err, RuntimeError):
+                  print(str(err))
+              print("Assignment stopped. A partial update may exist; inspect before retrying." if attempted else "No writes attempted.")
+              sys.exit(1)
           PY
