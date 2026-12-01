@@ -1,0 +1,11 @@
+name: Firebase staging authentication
+on:
+  workflow_dispatch:
+permissions: {}
+jobs:
+  registration:
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Registration only
+        run: echo "Select the firebase-staging-admin branch to run the isolated staging authentication test. No cloud credentials are requested by this registration workflow."
